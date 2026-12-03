@@ -27,3 +27,7 @@ dist
 .vscode
 .idea
 .DS_Store
+
+# Secrets and other non-build inputs.
+.env*
+node_modules
