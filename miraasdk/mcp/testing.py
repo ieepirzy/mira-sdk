@@ -19,7 +19,7 @@ class MemoryJobStore:
     def __init__(self) -> None:
         self.jobs: dict[str, JobRecord] = {}
         self.logs: dict[str, str] = {}
-        self._keys: dict[tuple[str | None, str], str] = {}
+        self._keys: dict[tuple[str, str], str] = {}
         self._lock = asyncio.Lock()
 
     # -- JobStore ------------------------------------------------------------
@@ -27,7 +27,7 @@ class MemoryJobStore:
     async def create(self, record: JobRecord) -> tuple[JobRecord, bool]:
         async with self._lock:
             if record.idempotency_key is not None:
-                key = (record.caller, record.idempotency_key)
+                key = (record.caller or "", record.idempotency_key)  # None == ""
                 existing = self._keys.get(key)
                 if existing is not None:
                     return self.jobs[existing], False
@@ -66,8 +66,8 @@ class MemoryJobStore:
 
     async def mark_failed(self, job_id: str, error: str) -> JobRecord | None:
         record = self.jobs.get(job_id)
-        if record is None or record.state.terminal:
-            return record
+        if record is None or record.state is not JobState.QUEUED:
+            return None  # only a still-queued job, like the reference SQL
         return self.finish(job_id, JobState.FAILED, error=error)
 
     # -- the worker's side, for tests ---------------------------------------
@@ -75,10 +75,12 @@ class MemoryJobStore:
     def append_log(self, job_id: str, text: str) -> None:
         self.logs[job_id] = self.logs.get(job_id, "") + text
 
-    def start(self, job_id: str) -> JobRecord:
-        record = replace(
-            self.jobs[job_id], state=JobState.RUNNING, started_at=datetime.now(timezone.utc)
-        )
+    def start(self, job_id: str) -> JobRecord | None:
+        """Claim a queued job, as a worker would: ``None`` if it is not queued."""
+        record = self.jobs[job_id]
+        if record.state is not JobState.QUEUED:
+            return None
+        record = replace(record, state=JobState.RUNNING, started_at=datetime.now(timezone.utc))
         self.jobs[job_id] = record
         return record
 

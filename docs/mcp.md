@@ -103,8 +103,12 @@ async def job_cancel(job_id: str) -> dict:
 If the job tools are registered under other names or with other parameter
 names, pass them in `JobToolNames`, so that hints and `log_ref` point at the
 real tools. An existing tool can be reused: harava's `get_job(job_id,
-wait_seconds)` serves as both status and wait with
-`JobToolNames(status="get_job", wait="get_job", max_seconds_param="wait_seconds", ...)`.
+wait_seconds)`, whose `wait_seconds` allows at most 40, serves as both status
+and wait with `JobTools(store, names=JobToolNames(status="get_job",
+wait="get_job", max_seconds_param="wait_seconds", ...), max_wait_seconds=40)`.
+`max_wait_seconds` must fit the wait tool's own bound, or every wait hint is
+uncallable; the contract check compares hinted values with the tool's
+`minimum`/`maximum`, so it catches a mismatch.
 
 What the helper guarantees:
 
@@ -117,7 +121,7 @@ What the helper guarantees:
 | Cancel | requests cancellation; the store or worker stops the job. A job that is already finished, or finishes during the call, is reported as `cancel: "already finished"`. |
 | Envelope | start and non-terminal states hint `job_wait` with the real `job_id`; terminal states say `done: true`. |
 | Caller isolation | a job belongs to the caller that started it; anyone else gets `job_not_found`, the same answer as for a job that does not exist. |
-| Launch failures | if `launch` raises, the job is marked failed with a fixed message (the exception is logged, never returned: it can carry DSNs or tokens). |
+| Launch failures | if `launch` raises for a new job, the job is marked failed with a fixed message (the exception is logged, never returned: it can carry DSNs or tokens). `mark_failed` only moves a job that is still queued, so a launch that raised after its hand-off succeeded cannot fail a job a worker already claimed, and a worker that claims it later finds it failed and stops. If a *relaunch* raises, the job is left as it is (an earlier launch may still be on its way); the next retry or the reaper settles it. |
 | Interrupted launches | if the call is cancelled during `launch`, or the server dies before it, the job stays queued with no `launched_at`, and the next start with the same key launches it. |
 | Retries return the outcome | a retry with the same key returns the same job, also when it failed. New work, including another attempt after a failure, takes a new key. |
 
@@ -133,6 +137,11 @@ There are two ways to hand a job to a worker:
   before either is recorded), so the worker must claim the job atomically,
   `UPDATE mcp_job SET state = 'running', started_at = now() WHERE job_id = :job_id
   AND state = 'queued' RETURNING *`, and stop if no row comes back.
+
+Whichever way it is launched, the worker guards every later update of the job
+with `AND state = 'running'` (its heartbeats, its log of the outcome, and its
+final `UPDATE ... SET state = 'succeeded'`), so it never overwrites a job the
+reaper has failed or a cancellation has settled.
 
 What stays with the service: the worker that runs the job, writes its log,
 updates `heartbeat_at` and honours `cancel_requested`; a reaper (below);
@@ -186,12 +195,14 @@ The statements, with bind parameters:
 
 ```sql
 -- create: insert, or return the existing job for this caller and key
+-- (JobTools passes caller=None for a single-tenant server: store it as '')
 INSERT INTO mcp_job (job_id, op, state, created_at, caller, idempotency_key, request_hash)
-VALUES (:job_id, :op, 'queued', :created_at, :caller, :idempotency_key, :request_hash)
+VALUES (:job_id, :op, 'queued', :created_at, coalesce(:caller, ''), :idempotency_key, :request_hash)
 ON CONFLICT (caller, idempotency_key) DO NOTHING
 RETURNING *;
 -- no row returned: the key exists, so read it
-SELECT * FROM mcp_job WHERE caller = :caller AND idempotency_key = :idempotency_key;
+SELECT * FROM mcp_job
+WHERE caller = coalesce(:caller, '') AND idempotency_key = :idempotency_key;
 
 -- log_tail
 SELECT line FROM (
@@ -209,9 +220,9 @@ RETURNING *;
 -- mark_launched
 UPDATE mcp_job SET launched_at = now() WHERE job_id = :job_id AND launched_at IS NULL;
 
--- mark_failed
+-- mark_failed: only a job no worker has claimed yet
 UPDATE mcp_job SET state = 'failed', error = :error, finished_at = now()
-WHERE job_id = :job_id AND state IN ('queued', 'running')
+WHERE job_id = :job_id AND state = 'queued'
 RETURNING *;
 ```
 
@@ -223,7 +234,10 @@ the offset (`WHERE seq > :offset ORDER BY seq`), stopping once the page passes
 `limit` characters. A page that is not `eof` must advance, so it always holds
 at least one line, even one longer than `limit`; `JobTools` raises rather than
 hint the same offset forever. Offsets only need to be monotonic, with 0 as the
-start. A service
+start. Paging by `seq` assumes one writer per job: identity values are taken at
+insert, not commit, so with concurrent writers a reader can page past a line
+that commits late. Keep one writer per job (the worker), or page by commit
+order. A service
 that already keeps its job state elsewhere (harava's `job` table, savy's
 queue) implements the protocol over that instead of adding these tables.
 
@@ -243,9 +257,17 @@ SET state = 'failed', finished_at = now(),
     error = 'The worker stopped responding; the job was abandoned.'
 WHERE (state = 'running' AND coalesce(heartbeat_at, started_at) < now() - interval '2 minutes')
    OR (state = 'queued' AND launched_at < now() - interval '10 minutes');
+-- With `launch`, also jobs whose launch never landed (no retry came to relaunch them).
+-- Not with the row-is-the-queue pattern, where launched_at stays NULL for every job.
+UPDATE mcp_job
+SET state = 'failed', finished_at = now(),
+    error = 'The job could not be started; the server logged why.'
+WHERE state = 'queued' AND launched_at IS NULL AND created_at < now() - interval '10 minutes';
 ```
 
-Pick the intervals from the job's real heartbeat cadence and queue latency.
+Pick the intervals from the job's real heartbeat cadence and queue latency. The
+worker's `AND state = 'running'` guard (above) is what keeps a slow but alive
+worker from overwriting the reaper's verdict.
 
 ## The contract test
 

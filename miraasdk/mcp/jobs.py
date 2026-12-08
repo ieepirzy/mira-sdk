@@ -117,6 +117,14 @@ class JobRecord:
     #: uses it to fail jobs whose worker died (see docs/mcp.md).
     heartbeat_at: datetime | None = None
 
+    def __post_init__(self) -> None:
+        # Accept raw database values: a text ``state`` column and a jsonb
+        # ``result`` that the driver returns as a string (asyncpg does).
+        if not isinstance(self.state, JobState):
+            object.__setattr__(self, "state", JobState(self.state))
+        if isinstance(self.result, (str, bytes)):
+            object.__setattr__(self, "result", json.loads(self.result))
+
 
 @dataclass(frozen=True)
 class LogChunk:
@@ -168,7 +176,11 @@ class JobStore(Protocol):
         ...
 
     async def mark_failed(self, job_id: str, error: str) -> JobRecord | None:
-        """Move a non-terminal job to ``failed`` (used when launching it failed)."""
+        """Move a job that is still ``queued`` to ``failed`` (used when
+        launching a new job failed), atomically: ``UPDATE ... WHERE state =
+        'queued'``. A job a worker has already claimed is left alone, so a
+        launch that raised after its hand-off succeeded cannot fail a running
+        job. Returns the updated job, or ``None`` when nothing changed."""
         ...
 
 
@@ -222,13 +234,13 @@ def request_hash(op: str, request: Mapping[str, Any]) -> str:
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
-        )
+        ).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError, a ValueError
     except (TypeError, ValueError) as exc:
         raise ValueError(
             f"the request of {op!r} must be plain JSON (convert UUIDs, datetimes "
             f"and models first): {exc}"
         ) from exc
-    return hashlib.sha256(canonical.encode()).hexdigest()
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def bounded_lines(
@@ -365,7 +377,11 @@ class JobTools:
     # -- tools -------------------------------------------------------------
 
     async def _launch(
-        self, record: JobRecord, launch: Callable[[JobRecord], Awaitable[None]]
+        self,
+        record: JobRecord,
+        launch: Callable[[JobRecord], Awaitable[None]],
+        *,
+        relaunch: bool,
     ) -> JobRecord:
         try:
             await launch(record)
@@ -376,10 +392,17 @@ class JobTools:
         except Exception:
             # The exception may carry DSNs or tokens: log it, don't return it.
             logger.exception("launching job %s (%s) failed", record.job_id, record.op)
-            failed = await self.store.mark_failed(
-                record.job_id, "The job could not be started; the server logged why."
-            )
-            return failed or await self.store.get(record.job_id) or record
+            if not relaunch:
+                # mark_failed only moves a still-queued job, so a launch that
+                # raised after its hand-off succeeded cannot fail a job a worker
+                # already claimed; and a worker that claims later finds it failed.
+                await self.store.mark_failed(
+                    record.job_id, "The job could not be started; the server logged why."
+                )
+            # A failed *relaunch* leaves the job as it is: an earlier launch may
+            # still be on its way to a worker. The next retry tries again, and
+            # the service's reaper fails it if no launch ever lands.
+            return await self.store.get(record.job_id) or record
         await self.store.mark_launched(record.job_id)
         return await self.store.get(record.job_id) or record
 
@@ -408,7 +431,9 @@ class JobTools:
         cancelled, or the server died), so it can run more than once for one
         job: make the worker claim the job atomically (``UPDATE ... SET
         state='running' WHERE state='queued'``) so that only one copy runs.
-        If it raises, the job is marked failed and the response says so.
+        If it raises for a new job that is still queued, the job is marked
+        failed and the response says so; if a relaunch raises, the job is
+        left for the next retry or the reaper.
         """
         if idempotency_key is not None and not (
             0 < len(idempotency_key) <= MAX_IDEMPOTENCY_KEY_CHARS
@@ -446,7 +471,7 @@ class JobTools:
             and stored.state is JobState.QUEUED
             and stored.launched_at is None
         ):
-            stored = await self._launch(stored, launch)
+            stored = await self._launch(stored, launch, relaunch=not created)
         return await self._respond(
             stored,
             "It runs in the background. This blocks until it settles or "

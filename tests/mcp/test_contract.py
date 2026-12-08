@@ -55,6 +55,49 @@ def test_bad_hints_are_reported(entry, fragment):
     assert any(fragment in p for p in problems), problems
 
 
+@pytest.mark.parametrize(
+    ("schema", "value", "ok"),
+    [
+        ({"type": "integer", "maximum": 40}, 45, False),
+        ({"type": "integer", "maximum": 40}, 40, True),
+        ({"type": "integer", "minimum": 0}, -1, False),
+        ({"type": "number", "exclusiveMaximum": 1}, 1, False),
+        ({"type": "number", "exclusiveMinimum": 0}, 0.1, True),
+        ({"enum": ["a", "b"]}, "c", False),
+        ({"const": "a"}, "a", True),
+        ({"anyOf": [{"type": "integer", "maximum": 5}, {"type": "null"}]}, 6, False),
+    ],
+)
+def test_bounds_and_enums_are_checked(schema, value, ok):
+    tools = {"t": {"properties": {"x": schema}}}
+    problems = check_response({"next": [{"tool": "t", "args": {"x": value}, "why": "w"}]}, tools)
+    assert (problems == []) is ok, problems
+
+
+async def test_a_wait_hint_above_the_wait_tools_bound_is_caught():
+    """Reusing a get_job(wait_seconds<=40) as the wait tool needs max_wait_seconds=40."""
+    tools = {
+        "get_job": {
+            "properties": {
+                "job_id": {"type": "string"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 40},
+            },
+            "required": ["job_id"],
+        },
+        "job_log": {"properties": {"job_id": {}, "offset": {}}},
+        "cancel_job": {"properties": {"job_id": {}}},
+    }
+    names = JobToolNames(status="get_job", wait="get_job", log="job_log", cancel="cancel_job",
+                         max_seconds_param="wait_seconds")
+    too_long = await JobTools(MemoryJobStore(), names=names).start(
+        "crawl", request={}, caller=None, idempotency_key=None)
+    with pytest.raises(AssertionError, match="wait_seconds=45"):
+        assert_response_hints(too_long, tools)
+    fits = await JobTools(MemoryJobStore(), names=names, max_wait_seconds=40).start(
+        "crawl", request={}, caller=None, idempotency_key=None)
+    assert_response_hints(fits, tools)
+
+
 def test_anyof_null_accepts_none():
     resp = {"next": [{"tool": "get_job", "args": {"job_id": "j", "label": None}, "why": "x"}]}
     assert check_response(resp, TOOLS) == []
@@ -223,6 +266,16 @@ def test_importing_miraasdk_mcp_pulls_in_no_other_face_and_no_http_client():
 
 
 def test_the_top_level_telemetry_exports_still_work():
-    code = "from miraasdk import ExportStats, MiraTelemetry; import miraasdk; print(miraasdk.__version__)"
+    code = (
+        "from miraasdk import ExportStats, MiraTelemetry; import miraasdk; "
+        "assert {'MiraTelemetry', 'ExportStats', 'telemetry'} <= set(dir(miraasdk)); "
+        "print(miraasdk.__version__)"
+    )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip()
+
+
+def test_the_telemetry_submodule_is_reachable_as_an_attribute():
+    code = "import miraasdk; print(miraasdk.telemetry.MiraTelemetry.__name__)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "MiraTelemetry"

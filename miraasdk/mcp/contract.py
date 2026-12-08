@@ -150,13 +150,36 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+def _within(value: Any, schema: Mapping[str, Any]) -> bool:
+    """``enum``/``const`` and numeric bounds, which pydantic emits for
+    ``Literal`` and ``Field(ge=, le=, gt=, lt=)``."""
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    if "const" in schema and value != schema["const"]:
+        return False
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        for key, ok in (
+            ("minimum", lambda b: value >= b),
+            ("maximum", lambda b: value <= b),
+            ("exclusiveMinimum", lambda b: value > b),
+            ("exclusiveMaximum", lambda b: value < b),
+        ):
+            bound = schema.get(key)
+            if isinstance(bound, (int, float)) and not isinstance(bound, bool) and not ok(bound):
+                return False
+    return True
+
+
 def _matches(value: Any, schema: Mapping[str, Any]) -> bool:
-    """A deliberately small type check: ``type`` (or a list of them) and
-    ``anyOf``/``oneOf`` branches. Anything else in the schema is not checked."""
+    """A deliberately small check: ``type`` (or a list of them), ``enum``,
+    ``const``, numeric bounds, and ``anyOf``/``oneOf`` branches. Anything else
+    in the schema (string formats, nested objects) is not checked."""
     for combinator in ("anyOf", "oneOf"):
         branches = schema.get(combinator)
         if isinstance(branches, list) and branches:
             return any(_matches(value, b) for b in branches if isinstance(b, Mapping))
+    if not _within(value, schema):
+        return False
     declared = schema.get("type")
     if declared is None:
         return True

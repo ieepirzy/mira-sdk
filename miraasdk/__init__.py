@@ -19,4 +19,12 @@ def __getattr__(name: str) -> Any:
         from . import telemetry
 
         return getattr(telemetry, name)
+    if name == "telemetry":  # `import miraasdk; miraasdk.telemetry.X` as before
+        import importlib
+
+        return importlib.import_module(".telemetry", __name__)
     raise AttributeError(f"module 'miraasdk' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__, "telemetry"})

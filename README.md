@@ -68,6 +68,8 @@ return respond({"stack": name}, next=[hint("get_stack", "Check the result.", nam
 
 `docs/mcp.md` has the rules, a reference Postgres schema for the job store, and the contract test every service adds.
 
+`import miraasdk` no longer imports `miraasdk.telemetry` eagerly: `MiraTelemetry`, `ExportStats` and `miraasdk.telemetry` load on first access, so that an MCP server importing `miraasdk.mcp` (or the driver process) does not load the OpenTelemetry SDK. `from miraasdk import MiraTelemetry` works as before.
+
 ## Design
 
 - **Non-blocking by construction.** Spans are queued and exported on a background thread (`BatchSpanProcessor`); this module never wires a synchronous exporter. A telemetry backend being down must not fail or stall the operation that emitted the span.

@@ -456,3 +456,61 @@ def test_bounded_lines():
     lines, cut = bounded_lines(["a", "b", "c"], 2)
     assert (lines, cut) == (["b", "c"], True)
     assert bounded_lines(["a"], 5) == (["a"], False)
+
+
+async def test_a_launch_that_raises_after_the_worker_claimed_the_job_does_not_fail_it(tools, store):
+    async def acked_late(record):
+        store.start(record.job_id)  # the hand-off worked and a worker claimed it
+        raise TimeoutError("broker ack timed out")
+
+    out = await _start(tools, launch=acked_late)
+    assert out["status"] == "running"
+    assert store.jobs[out["job_id"]].state is JobState.RUNNING
+
+
+async def test_a_failed_launch_of_a_new_job_stops_a_late_worker_from_claiming_it(tools, store):
+    async def handed_off_then_raised(record):
+        raise TimeoutError("broker ack timed out")
+
+    out = await _start(tools, launch=handed_off_then_raised)
+    assert out["status"] == "failed"
+    assert store.start(out["job_id"]) is None  # the worker's claim finds it failed
+
+
+async def test_a_failed_relaunch_leaves_the_job_for_an_earlier_launch(tools, store):
+    await _start(tools)  # created; its first launch may still be in flight
+
+    async def flaky(record):
+        raise ConnectionResetError("broker reset")
+
+    retry = await _start(tools, launch=flaky)
+    (job,) = store.jobs.values()
+    assert retry["status"] == "queued" and job.state is JobState.QUEUED
+    assert job.launched_at is None  # the next retry tries again
+    assert store.start(job.job_id) is not None  # an earlier launch can still run it
+
+
+def test_a_record_accepts_raw_database_values():
+    from datetime import datetime, timezone
+
+    from miraasdk.mcp import JobRecord
+
+    record = JobRecord(
+        job_id="j", op="x", state="running", created_at=datetime.now(timezone.utc),
+        result='{"url": "https://x"}',
+    )
+    assert record.state is JobState.RUNNING
+    assert record.result == {"url": "https://x"}
+
+
+async def test_memory_store_treats_no_caller_and_empty_caller_as_one(tools, store):
+    a = await _start(tools, caller=None)
+    b = await _start(tools, caller="")
+    assert a["job_id"] == b["job_id"]
+
+
+def test_a_lone_surrogate_in_the_request_is_a_clear_error():
+    from miraasdk.mcp import request_hash
+
+    with pytest.raises(ValueError, match="plain JSON"):
+        request_hash("deploy", {"name": "\ud800"})
