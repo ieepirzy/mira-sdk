@@ -30,6 +30,14 @@ happens to export spans — coupling it to driver privileges would make
 "add tracing to my service" also mean "grant this service infra read
 access," which is a blast-radius mistake, not a convenience.
 
+### A third, unprivileged module: `miraasdk.mcp`
+
+`miraasdk.mcp` (added 2026-12, Loimi decision-record 2050bd98) is shared code
+for the MCP servers across the ecosystem: the `next`/`done` envelope and the
+async job pattern. It is neither face above. It has no runtime dependencies,
+needs no privileges, and must not import `miraasdk.driver` or an HTTP client;
+a test enforces that. It has its own `[mcp]` extra. See `docs/mcp.md`.
+
 ## What ties them together
 
 Both faces terminate at the same place: one agent, one MCP connection,

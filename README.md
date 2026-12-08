@@ -4,16 +4,18 @@
 [![PyPI version](https://img.shields.io/pypi/v/miraasdk)](https://pypi.org/project/miraasdk/)
 [![Python versions](https://img.shields.io/pypi/pyversions/miraasdk)](https://pypi.org/project/miraasdk/)
 
-Client SDK for agent processes in the Mira ecosystem (MiraRun/MiraGen). Ships two deliberately separated faces (see `docs/architecture.md` for why they must never share a process):
+Client SDK for agent processes in the Mira ecosystem (MiraRun/MiraGen). Ships two deliberately separated faces (see `docs/architecture.md` for why they must never share a process), plus shared helpers for MCP servers:
 
 - **`miraasdk.telemetry`** — run-scoped OTLP telemetry export, correlated with the run/routine/agent identity a Mira-orchestrated process already has. For embedding in any ordinary service.
 - **`miraasdk.driver`** — a standalone, privileged, read-only infrastructure observer: bounded Docker discovery (list/inspect/logs/stats), host metrics with OpenTelemetry semantic-convention names, poll-based container death/OOM detection with post-mortem log tails, and a report loop (`mira-driver`) that publishes to MiraRun's reported-target endpoint (ADR-022) and/or movingfirm-admin's infra collector.
+- **`miraasdk.mcp`** — shared helpers for our MCP servers: the `next`/`done` envelope that multi-step tools return, the async job pattern for long-running tools (start / status / wait / log / cancel over a durable store each service owns), and contract-test helpers that check every hinted tool exists. Dependency-free; works with fastmcp and the `mcp` SDK alike. See `docs/mcp.md`.
 
 ## Install
 
 ```bash
 pip install miraasdk            # telemetry only
 pip install 'miraasdk[driver]'  # + the driver toolkit (httpx)
+pip install 'miraasdk[mcp]'     # + MCP server helpers (no extra dependencies)
 ```
 
 ## Quickstart
@@ -46,6 +48,25 @@ mira-driver
 ```
 
 Configuration is env vars only, documented in `miraasdk/driver/process.py`. The reference deployment — a read-only Docker socket proxy plus the driver, as one Compose stack — lives in `deploy/`; the production runbook for registering it as a Portainer git-backed stack is `docs/deployment.md`. As designed, the socket proxy is the single privileged component, and it doubles as MiraRun's direct-pull endpoint on WireGuard-reachable hosts. As a library, the same pieces compose explicitly: `DriverRunner(DockerDriver(...), [MirarunReportSink(...), AdminCollectorSink(...)], ...)`.
+
+## MCP server helpers
+
+```python
+from miraasdk.mcp import JobTools, hint, respond
+
+jobs = JobTools(store)  # your service's JobStore over its own database
+
+@mcp.tool()
+async def start_redeploy(stack: str, idempotency_key: str | None = None) -> dict:
+    return await jobs.start("redeploy", request={"stack": stack}, caller=caller(),
+                            idempotency_key=idempotency_key, require_key=True,
+                            launch=enqueue)
+# job_status / job_wait / job_log / job_cancel call jobs.status/wait/log/cancel.
+
+return respond({"stack": name}, next=[hint("get_stack", "Check the result.", name=name)])
+```
+
+`docs/mcp.md` has the rules, a reference Postgres schema for the job store, and the contract test every service adds.
 
 ## Design
 
