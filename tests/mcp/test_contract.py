@@ -85,6 +85,7 @@ def test_scan_finds_literal_hints_and_flags_dynamic_ones(tmp_path):
         textwrap.dedent(
             """
             from miraasdk.mcp import Hint, hint
+            from miraasdk.mcp.envelope import hint as h
             import miraasdk.mcp as m
 
             def a(job_id):
@@ -93,20 +94,33 @@ def test_scan_finds_literal_hints_and_flags_dynamic_ones(tmp_path):
                     m.hint("list_jobs", "why"),
                     Hint(tool="get_job", why="why"),
                     hint(NAME, "why"),
+                    h("get_job", "aliased", job_id=job_id),
                 ]
             """
         )
     )
     scan = scan_hints(tmp_path)
     assert set(scan.tools) == {"get_job", "list_jobs"}
-    assert len(scan.tools["get_job"]) == 2
-    assert [loc.line for loc in scan.unresolved] == [10]
+    assert len(scan.tools["get_job"]) == 3
+    assert [loc.line for loc in scan.unresolved] == [11]
 
     with pytest.raises(AssertionError, match="not a string literal"):
         assert_source_hints(scan, TOOLS)
-    assert_source_hints(scan, TOOLS, allow_unresolved=[f"{src}:10"])
+    assert_source_hints(scan, TOOLS, allow_unresolved=[f"{src}:11"])
     with pytest.raises(AssertionError, match="'list_jobs', which this server does not register"):
-        assert_source_hints(scan, ["get_job"], allow_unresolved=[f"{src}:10"])
+        assert_source_hints(scan, ["get_job"], allow_unresolved=[f"{src}:11"])
+
+
+def test_job_tool_parameters_are_checked_when_schemas_are_given():
+    schemas = {
+        "job_status": {"properties": {"job_id": {}}},
+        "job_wait": {"properties": {"job_id": {}, "wait_seconds": {}}},
+        "job_log": {"properties": {"job_id": {}, "offset": {}}},
+        "job_cancel": {"properties": {"job_id": {}}},
+    }
+    with pytest.raises(AssertionError, match="'job_wait' has no parameter 'max_seconds'"):
+        assert_job_tools_registered(JobToolNames(), schemas)
+    assert_job_tools_registered(JobToolNames(max_seconds_param="wait_seconds"), schemas)
 
 
 def test_job_tool_names_must_be_registered():
@@ -185,11 +199,30 @@ async def test_with_a_real_fastmcp_server():
     await _exercise(server, call)
 
 
-def test_importing_miraasdk_mcp_pulls_in_neither_the_driver_nor_an_http_client():
+FORBIDDEN_FOR_MCP = (
+    "miraasdk.driver",
+    "miraasdk.telemetry",
+    "opentelemetry",
+    "httpx",
+    "requests",
+    "urllib3",
+    "aiohttp",
+    "http.client",
+    "urllib.request",
+)
+
+
+def test_importing_miraasdk_mcp_pulls_in_no_other_face_and_no_http_client():
     code = (
         "import sys, miraasdk.mcp, miraasdk.mcp.contract, miraasdk.mcp.testing; "
-        "bad = sorted(m for m in sys.modules if m.startswith(('miraasdk.driver', 'httpx'))); "
+        f"bad = sorted(m for m in sys.modules if m.startswith({FORBIDDEN_FOR_MCP!r})); "
         "print(','.join(bad))"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == ""
+
+
+def test_the_top_level_telemetry_exports_still_work():
+    code = "from miraasdk import ExportStats, MiraTelemetry; import miraasdk; print(miraasdk.__version__)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip()

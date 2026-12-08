@@ -52,12 +52,17 @@ class MemoryJobStore:
     async def request_cancel(self, job_id: str) -> JobRecord | None:
         record = self.jobs.get(job_id)
         if record is None or record.state.terminal:
-            return record
+            return None  # nothing changed, like the reference SQL
         if record.state is JobState.QUEUED:
             return self.finish(job_id, JobState.CANCELLED, cancel_requested=True)
         record = replace(record, cancel_requested=True)
         self.jobs[job_id] = record
         return record
+
+    async def mark_launched(self, job_id: str) -> None:
+        record = self.jobs.get(job_id)
+        if record is not None and record.launched_at is None:
+            self.jobs[job_id] = replace(record, launched_at=datetime.now(timezone.utc))
 
     async def mark_failed(self, job_id: str, error: str) -> JobRecord | None:
         record = self.jobs.get(job_id)
@@ -74,6 +79,11 @@ class MemoryJobStore:
         record = replace(
             self.jobs[job_id], state=JobState.RUNNING, started_at=datetime.now(timezone.utc)
         )
+        self.jobs[job_id] = record
+        return record
+
+    def heartbeat(self, job_id: str) -> JobRecord:
+        record = replace(self.jobs[job_id], heartbeat_at=datetime.now(timezone.utc))
         self.jobs[job_id] = record
         return record
 

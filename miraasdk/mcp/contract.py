@@ -66,13 +66,31 @@ def _python_files(paths: Iterable[str | Path]) -> Iterable[Path]:
             yield path
 
 
+def _hint_aliases(tree: ast.AST) -> set[str]:
+    """``hint``/``Hint`` plus any local names they are imported as
+    (``from miraasdk.mcp import hint as h``)."""
+    names = set(HINT_CALLABLES)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("miraasdk.mcp"):
+            for alias in node.names:
+                if alias.name in HINT_CALLABLES and alias.asname:
+                    names.add(alias.asname)
+    return names
+
+
 def scan_hints(*paths: str | Path) -> HintScan:
-    """Collect the tools hinted in the Python files under ``paths``."""
+    """Collect the tools hinted in the Python files under ``paths``.
+
+    It sees calls to ``hint``/``Hint`` (also as attributes, e.g. ``m.hint``,
+    and under ``import ... as`` aliases). It does not see hints written as raw
+    dicts; build them with ``hint`` so that this check covers them.
+    """
     scan = HintScan()
     for path in _python_files(paths):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        callables = _hint_aliases(tree)
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or _call_name(node.func) not in HINT_CALLABLES:
+            if not isinstance(node, ast.Call) or _call_name(node.func) not in callables:
                 continue
             where = Location(str(path), node.lineno)
             tool_arg: ast.expr | None = node.args[0] if node.args else None
@@ -262,8 +280,23 @@ def assert_source_hints(
         raise AssertionError("hint problems:\n- " + "\n- ".join(problems))
 
 
-def assert_job_tools_registered(names: JobToolNames, tools: Iterable[str]) -> None:
-    """The job tools :class:`~miraasdk.mcp.jobs.JobTools` hints are registered."""
-    missing = [n for n in names.all() if n not in set(tools)]
+def assert_job_tools_registered(
+    names: JobToolNames, tools: Mapping[str, Mapping[str, Any]] | Iterable[str]
+) -> None:
+    """The job tools :class:`~miraasdk.mcp.jobs.JobTools` hints are registered.
+    Given ``{name: schema}`` (from :func:`server_tools`), it also checks that
+    each accepts the parameters the hints pass."""
+    registered = tools if isinstance(tools, Mapping) else {t: {} for t in tools}
+    missing = [n for n in names.all() if n not in registered]
     if missing:
         raise AssertionError(f"JobTools hints {missing}, which this server does not register")
+    problems = []
+    for tool, params in names.params().items():
+        props = registered[tool].get("properties")
+        if not isinstance(props, Mapping):
+            continue  # no schema given: names only
+        problems += [
+            f"{tool!r} has no parameter {p!r}, which JobTools passes" for p in params if p not in props
+        ]
+    if problems:
+        raise AssertionError("job tool problems:\n- " + "\n- ".join(problems))

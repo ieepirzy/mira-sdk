@@ -18,8 +18,8 @@ service registers its own tools (fastmcp, or the ``mcp`` SDK's MCPServer) and
 calls into it. Storage is the :class:`JobStore` protocol, which each service
 implements over its own database, so each service keeps ownership of its job
 data; ``docs/mcp.md`` has a reference Postgres schema. Running the work is the
-service's too: :meth:`JobTools.start` takes an optional ``launch`` callback, or
-the inserted row can itself be what a worker picks up.
+service's too: the inserted row can itself be what a worker picks up (the
+most robust choice), or :meth:`JobTools.start` takes a ``launch`` callback.
 """
 
 from __future__ import annotations
@@ -28,15 +28,16 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
-from .envelope import Hint, error, hint, respond
+from .envelope import Hint, error, respond
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,9 @@ MAX_TAIL_LINE_CHARS = 400
 DEFAULT_LOG_PAGE_CHARS = 16_000
 MAX_LOG_PAGE_CHARS = 64_000
 MAX_IDEMPOTENCY_KEY_CHARS = 200
+#: A notifying store is re-checked at least this often, so a change that
+#: happened before it subscribed (a lost wakeup) costs at most this long.
+NOTIFY_SLICE_SECONDS = 2.0
 
 
 class JobState(str, Enum):
@@ -74,9 +78,17 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _aware(value: datetime | None) -> datetime | None:
+    """A naive timestamp from a store (e.g. a ``timestamp`` column without a
+    time zone) is taken to be UTC."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
 @dataclass(frozen=True)
 class JobRecord:
-    """One job as the store holds it. Timestamps are timezone-aware."""
+    """One job as the store holds it. Naive timestamps are read as UTC."""
 
     job_id: str
     op: str
@@ -85,8 +97,10 @@ class JobRecord:
     started_at: datetime | None = None
     finished_at: datetime | None = None
     exit_code: int | None = None
+    #: Why a failed job failed, for the client: no secrets, no raw exceptions.
     error: str | None = None
-    #: Who started it. Reads and the idempotency key are scoped to it.
+    #: Who started it. Reads and the idempotency key are scoped to it; ``None``
+    #: and ``""`` are the same caller (a store may persist either).
     caller: str | None = None
     idempotency_key: str | None = None
     #: SHA-256 of the canonical (op, request); a reused key with a different
@@ -96,13 +110,19 @@ class JobRecord:
     #: Small, JSON-serialisable outcome for a terminal job (ids, counts, URLs).
     #: Large output belongs in the log or in the service's own read tools.
     result: Mapping[str, Any] | None = None
+    #: When ``launch`` handed the job over. ``None`` on a queued job means it
+    #: was never confirmed launched, and the next start with its key launches it.
+    launched_at: datetime | None = None
+    #: The worker's last sign of life. Shown in status; the service's reaper
+    #: uses it to fail jobs whose worker died (see docs/mcp.md).
+    heartbeat_at: datetime | None = None
 
 
 @dataclass(frozen=True)
 class LogChunk:
     text: str
     #: Where the next page starts. Offsets are store-defined but monotonic, and
-    #: 0 is the start of the log.
+    #: 0 is the start of the log. A page that is not ``eof`` must advance.
     next_offset: int
     #: True when nothing more is stored *yet*; a running job may append more.
     eof: bool
@@ -129,14 +149,22 @@ class JobStore(Protocol):
         ...
 
     async def read_log(self, job_id: str, offset: int, limit: int) -> LogChunk:
-        """Up to ``limit`` characters of the log from ``offset``."""
+        """About ``limit`` characters of the log from ``offset``. A page that is
+        not ``eof`` must move ``next_offset`` past ``offset``, even when that
+        means returning one line longer than ``limit``."""
         ...
 
     async def request_cancel(self, job_id: str) -> JobRecord | None:
         """Record that cancellation was asked for. A store may move a job that
         is still queued straight to ``cancelled``; a running one is stopped by
         the worker, which sees ``cancel_requested``. Returns the updated job,
-        or ``None`` when there is no such job. A terminal job is unchanged."""
+        or ``None`` when nothing was changed (no such job, or already
+        terminal); :class:`JobTools` then re-reads the job."""
+        ...
+
+    async def mark_launched(self, job_id: str) -> None:
+        """Record that ``launch`` handed the job over (set ``launched_at``).
+        Only called when :meth:`JobTools.start` is given a ``launch``."""
         ...
 
     async def mark_failed(self, job_id: str, error: str) -> JobRecord | None:
@@ -147,7 +175,9 @@ class JobStore(Protocol):
 @runtime_checkable
 class NotifyingJobStore(JobStore, Protocol):
     """Optional: a store that can wake a waiter when a job changes (e.g. Postgres
-    LISTEN/NOTIFY). Without it, :meth:`JobTools.wait` polls ``get`` with backoff."""
+    LISTEN/NOTIFY). Without it, :meth:`JobTools.wait` polls ``get`` with backoff.
+    Each call is capped at ``NOTIFY_SLICE_SECONDS`` and followed by a ``get``, so
+    a notification sent before the store subscribed is not waited out."""
 
     async def wait_for_change(self, job_id: str, timeout: float) -> None:
         """Return when the job may have changed, or after ``timeout`` seconds."""
@@ -156,26 +186,48 @@ class NotifyingJobStore(JobStore, Protocol):
 
 @dataclass(frozen=True)
 class JobToolNames:
-    """The names this service registered the job tools under. Hints use them,
-    so they must match the server's real tools; the contract test checks it."""
+    """The names this service registered the job tools, and their parameters,
+    under. Hints use them, so they must match the server's real tools; the
+    contract test checks it. An existing tool can be reused, e.g. harava's
+    ``get_job(job_id, wait_seconds)`` as ``wait="get_job",
+    max_seconds_param="wait_seconds"``."""
 
     status: str = "job_status"
     wait: str = "job_wait"
     log: str = "job_log"
     cancel: str = "job_cancel"
+    job_id_param: str = "job_id"
+    max_seconds_param: str = "max_seconds"
+    offset_param: str = "offset"
 
     def all(self) -> tuple[str, ...]:
         return (self.status, self.wait, self.log, self.cancel)
 
+    def params(self) -> dict[str, tuple[str, ...]]:
+        """The parameters each job tool must accept for the hints to work."""
+        jid = self.job_id_param
+        need: dict[str, set[str]] = {name: {jid} for name in self.all()}
+        need[self.wait].add(self.max_seconds_param)
+        need[self.log].add(self.offset_param)
+        return {name: tuple(sorted(p)) for name, p in need.items()}
+
 
 def request_hash(op: str, request: Mapping[str, Any]) -> str:
-    """SHA-256 of the canonical JSON of ``(op, request)``."""
-    canonical = json.dumps(
-        {"op": op, "request": request},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
+    """SHA-256 of the canonical JSON of ``(op, request)``. ``request`` must be
+    plain JSON (convert UUIDs, datetimes and models first)."""
+    try:
+        canonical = json.dumps(
+            {"op": op, "request": request},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"the request of {op!r} must be plain JSON (convert UUIDs, datetimes "
+            f"and models first): {exc}"
+        ) from exc
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -198,7 +250,12 @@ def bounded_lines(
 
 
 def _iso(value: datetime | None) -> str | None:
+    value = _aware(value)
     return value.isoformat() if value is not None else None
+
+
+def _same_caller(a: str | None, b: str | None) -> bool:
+    return (a or "") == (b or "")
 
 
 @dataclass
@@ -222,9 +279,9 @@ class JobTools:
     new_job_id: Callable[[], str] = field(default=lambda: uuid.uuid4().hex)
 
     def __post_init__(self) -> None:
-        if not 0 < self.max_wait_seconds <= WAIT_CEILING_SECONDS:
+        if not 1 <= self.max_wait_seconds <= WAIT_CEILING_SECONDS:
             raise ValueError(
-                f"max_wait_seconds must be in (0, {WAIT_CEILING_SECONDS:g}] "
+                f"max_wait_seconds must be in [1, {WAIT_CEILING_SECONDS:g}] "
                 "(decision 39fce171: stay below every timeout on the path)"
             )
         if not 0 <= self.tail_lines <= MAX_TAIL_LINES:
@@ -233,13 +290,17 @@ class JobTools:
     # -- hints -------------------------------------------------------------
 
     def _wait_hint(self, job_id: str, why: str) -> Hint:
-        return hint(
-            self.names.wait, why, job_id=job_id, max_seconds=int(self.max_wait_seconds)
+        n = self.names
+        return Hint(
+            tool=n.wait,
+            why=why,
+            args={n.job_id_param: job_id, n.max_seconds_param: int(self.max_wait_seconds)},
         )
 
     def log_ref(self, job_id: str) -> dict[str, Any]:
         """Where the full log is: a call to this server's log tool."""
-        return {"tool": self.names.log, "args": {"job_id": job_id, "offset": 0}}
+        n = self.names
+        return {"tool": n.log, "args": {n.job_id_param: job_id, n.offset_param: 0}}
 
     def _not_found(self, job_id: str) -> dict[str, Any]:
         return error(
@@ -250,24 +311,25 @@ class JobTools:
 
     async def _visible(self, job_id: str, caller: str | None) -> JobRecord | None:
         record = await self.store.get(job_id)
-        if record is None or record.caller != caller:
+        if record is None or not _same_caller(record.caller, caller):
             return None
         return record
 
     # -- views -------------------------------------------------------------
 
     def _elapsed(self, record: JobRecord) -> float:
-        began = record.started_at or record.created_at
-        ended = record.finished_at or self.now()
+        began = _aware(record.started_at) or _aware(record.created_at) or self.now()
+        ended = _aware(record.finished_at) or self.now()
         return round(max(0.0, (ended - began).total_seconds()), 1)
 
     async def _view(self, record: JobRecord) -> dict[str, Any]:
-        tail, truncated = bounded_lines(
-            await self.store.log_tail(record.job_id, self.tail_lines)
+        raw = (
+            await self.store.log_tail(record.job_id, self.tail_lines + 1)
             if self.tail_lines
-            else [],
-            self.tail_lines,
+            else []
         )
+        # One line more than shown, so dropping lines is detectable.
+        tail, truncated = bounded_lines(raw, self.tail_lines)
         view: dict[str, Any] = {
             "job_id": record.job_id,
             "op": record.op,
@@ -278,6 +340,7 @@ class JobTools:
             "created_at": _iso(record.created_at),
             "started_at": _iso(record.started_at),
             "finished_at": _iso(record.finished_at),
+            "heartbeat_at": _iso(record.heartbeat_at),
             "cancel_requested": record.cancel_requested,
             "log_tail": tail,
             "log_tail_truncated": truncated,
@@ -288,14 +351,37 @@ class JobTools:
         return view
 
     async def _respond(
-        self, record: JobRecord, why_wait: str, **extra: Any
+        self, record: JobRecord, why_wait: str | None = None, **extra: Any
     ) -> dict[str, Any]:
         view = {**(await self._view(record)), **extra}
         if record.state.terminal:
             return respond(view, done=True)
-        return respond(view, next=[self._wait_hint(record.job_id, why_wait)])
+        why = why_wait or (
+            f"Still {record.state.value}. This blocks until it settles or "
+            f"{int(self.max_wait_seconds)} s pass; call it instead of polling."
+        )
+        return respond(view, next=[self._wait_hint(record.job_id, why)])
 
     # -- tools -------------------------------------------------------------
+
+    async def _launch(
+        self, record: JobRecord, launch: Callable[[JobRecord], Awaitable[None]]
+    ) -> JobRecord:
+        try:
+            await launch(record)
+        except asyncio.CancelledError:
+            # The call was cancelled mid-launch (client gone, timeout). Leave the
+            # job unlaunched: a retry with the same key launches it.
+            raise
+        except Exception:
+            # The exception may carry DSNs or tokens: log it, don't return it.
+            logger.exception("launching job %s (%s) failed", record.job_id, record.op)
+            failed = await self.store.mark_failed(
+                record.job_id, "The job could not be started; the server logged why."
+            )
+            return failed or await self.store.get(record.job_id) or record
+        await self.store.mark_launched(record.job_id)
+        return await self.store.get(record.job_id) or record
 
     async def start(
         self,
@@ -311,11 +397,18 @@ class JobTools:
         ``(caller, idempotency_key)`` started.
 
         ``request`` is what identifies the work (the tool's validated
-        arguments); a key reused with a different request is refused.
-        ``launch`` hands a newly created job to the service's worker; if it
-        raises, the job is marked failed and the response says so.
-        ``require_key`` refuses a call without a key: set it for operations
-        that are not safe to run twice (deploys, migrations, publishes).
+        arguments, as plain JSON); a key reused with a different request is
+        refused. ``require_key`` refuses a call without a key: set it for
+        operations that are not safe to run twice (deploys, migrations,
+        publishes).
+
+        ``launch`` hands the job to the service's worker and must return
+        quickly. It is called for a new job, and again for a reused job that is
+        still queued and was never confirmed launched (the first call was
+        cancelled, or the server died), so it can run more than once for one
+        job: make the worker claim the job atomically (``UPDATE ... SET
+        state='running' WHERE state='queued'``) so that only one copy runs.
+        If it raises, the job is marked failed and the response says so.
         """
         if idempotency_key is not None and not (
             0 < len(idempotency_key) <= MAX_IDEMPOTENCY_KEY_CHARS
@@ -348,14 +441,12 @@ class JobTools:
                 "idempotency_key for a new one.",
                 code="idempotency_conflict",
             )
-        if created and launch is not None:
-            try:
-                await launch(stored)
-            except Exception as exc:  # the worker refused; say so, don't hang
-                logger.exception("launching job %s (%s) failed", stored.job_id, op)
-                stored = await self.store.mark_failed(
-                    stored.job_id, f"could not start: {exc}"
-                ) or replace(stored, state=JobState.FAILED, error=f"could not start: {exc}")
+        if (
+            launch is not None
+            and stored.state is JobState.QUEUED
+            and stored.launched_at is None
+        ):
+            stored = await self._launch(stored, launch)
         return await self._respond(
             stored,
             "It runs in the background. This blocks until it settles or "
@@ -367,18 +458,22 @@ class JobTools:
         record = await self._visible(job_id, caller)
         if record is None:
             return self._not_found(job_id)
-        return await self._respond(
-            record, "Still running. This blocks until it settles instead of polling."
-        )
+        return await self._respond(record)
 
     async def wait(
         self, job_id: str, max_seconds: float, *, caller: str | None
     ) -> dict[str, Any]:
         """Block until the job is terminal or ``max_seconds`` pass (capped at
         ``max_wait_seconds``), then answer like :meth:`status`."""
-        if max_seconds < 0:
-            return error("max_seconds must be 0 or more.", code="invalid_argument")
-        budget = min(float(max_seconds), self.max_wait_seconds)
+        try:
+            requested = float(max_seconds)
+        except (TypeError, ValueError, OverflowError):
+            requested = math.nan
+        if not math.isfinite(requested) or requested < 0:
+            return error(
+                "max_seconds must be a finite number, 0 or more.", code="invalid_argument"
+            )
+        budget = min(requested, self.max_wait_seconds)
         record = await self._visible(job_id, caller)
         if record is None:
             return self._not_found(job_id)
@@ -391,7 +486,9 @@ class JobTools:
             if remaining <= 0:
                 break
             if notifying:
-                await self.store.wait_for_change(job_id, remaining)  # type: ignore[attr-defined]
+                await self.store.wait_for_change(  # type: ignore[attr-defined]
+                    job_id, min(remaining, NOTIFY_SLICE_SECONDS)
+                )
             else:
                 await self.sleep(min(interval, remaining))
                 interval = min(interval * 2, 2.0)
@@ -400,11 +497,13 @@ class JobTools:
             "waited_seconds": round(self.monotonic() - started, 1),
             "settled": record.state.terminal,
         }
-        if budget < max_seconds:
+        if budget < requested:
             extra["max_seconds_capped_to"] = budget
         return await self._respond(
-            record, "Not settled yet. Wait again; each call blocks at most "
-            f"{int(self.max_wait_seconds)} s.", **extra
+            record,
+            f"Still {record.state.value}. Wait again; each call blocks at most "
+            f"{int(self.max_wait_seconds)} s.",
+            **extra,
         )
 
     async def log(
@@ -423,6 +522,12 @@ class JobTools:
             return self._not_found(job_id)
         limit = max(1, min(limit, MAX_LOG_PAGE_CHARS))
         chunk = await self.store.read_log(job_id, offset, limit)
+        if not chunk.eof and chunk.next_offset <= offset:
+            # Hinting the same offset again would loop the agent forever.
+            raise RuntimeError(
+                f"{type(self.store).__name__}.read_log returned a page that is not "
+                f"eof but does not advance (offset {offset}, next {chunk.next_offset})"
+            )
         payload = {
             "job_id": job_id,
             "status": record.state.value,
@@ -431,15 +536,15 @@ class JobTools:
             "eof": chunk.eof,
             "text": chunk.text,
         }
+        n = self.names
         if not chunk.eof:
             return respond(
                 payload,
                 next=[
-                    hint(
-                        self.names.log,
-                        "More log follows from next_offset.",
-                        job_id=job_id,
-                        offset=chunk.next_offset,
+                    Hint(
+                        tool=n.log,
+                        why="More log follows from next_offset.",
+                        args={n.job_id_param: job_id, n.offset_param: chunk.next_offset},
                     )
                 ],
             )
@@ -447,7 +552,11 @@ class JobTools:
             return respond(payload, done=True)
         return respond(
             payload,
-            next=[self._wait_hint(job_id, "The job is still writing its log; wait for it to settle.")],
+            next=[
+                self._wait_hint(
+                    job_id, "The job is still writing its log; wait for it to settle."
+                )
+            ],
         )
 
     async def cancel(self, job_id: str, *, caller: str | None) -> dict[str, Any]:
@@ -455,8 +564,15 @@ class JobTools:
         if record is None:
             return self._not_found(job_id)
         if record.state.terminal:
-            return await self._respond(record, "", cancel="already finished")
-        updated = await self.store.request_cancel(job_id) or record
+            return await self._respond(record, cancel="already finished")
+        updated = await self.store.request_cancel(job_id)
+        if updated is None:
+            # Nothing changed: it finished meanwhile (or vanished). Re-read.
+            updated = await self.store.get(job_id)
+            if updated is None:
+                return self._not_found(job_id)
+            if updated.state.terminal:
+                return await self._respond(updated, cancel="already finished")
         return await self._respond(
             updated,
             "Cancellation was requested; this blocks until the job stops.",

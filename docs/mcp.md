@@ -6,9 +6,12 @@ this module as its home; supersedes 3f394b5e) and 39fce171 (long-running MCP
 tools use the async job pattern).
 
 `miraasdk.mcp` is the third face of this package, next to `telemetry` and
-`driver`. It has no runtime dependencies, works with fastmcp and with the `mcp`
-SDK's `MCPServer` alike, and imports neither `miraasdk.driver` nor an HTTP
-client (a test enforces this). Install it with `pip install 'miraasdk[mcp]'`.
+`driver`. It works with fastmcp and with the `mcp` SDK's `MCPServer` alike.
+Importing it loads neither `miraasdk.driver` nor `miraasdk.telemetry`, nor an
+HTTP client (a test enforces this). The `[mcp]` extra adds no dependencies of
+its own; the package's core dependencies (the OpenTelemetry SDK and exporter)
+are still installed with it, but `import miraasdk.mcp` does not load them.
+Install it with `pip install 'miraasdk[mcp]'`.
 
 | Module | What it is for |
 |---|---|
@@ -97,28 +100,43 @@ async def job_cancel(job_id: str) -> dict:
     return await jobs.cancel(job_id, caller=current_caller())
 ```
 
-If the job tools are registered under other names, pass
-`JobTools(store, names=JobToolNames(status=..., wait=..., log=..., cancel=...))`
-so that hints and `log_ref` point at the real tools.
+If the job tools are registered under other names or with other parameter
+names, pass them in `JobToolNames`, so that hints and `log_ref` point at the
+real tools. An existing tool can be reused: harava's `get_job(job_id,
+wait_seconds)` serves as both status and wait with
+`JobToolNames(status="get_job", wait="get_job", max_seconds_param="wait_seconds", ...)`.
 
 What the helper guarantees:
 
 | Property | How |
 |---|---|
-| Idempotent start | `(caller, idempotency_key)` returns the existing job (`reused: true`) and does not launch again. The same key with a different `(op, request)` is refused with `idempotency_conflict`. `require_key=True` refuses a call without a key. |
-| Bounded status | state, `exit_code`, `failure`, `elapsed_seconds`, the last 20 log lines (each cut to 400 characters), `result` for a terminal job, and `log_ref`. |
+| Idempotent start | `(caller, idempotency_key)` returns the existing job (`reused: true`). The same key with a different `(op, request)` is refused with `idempotency_conflict`. `require_key=True` refuses a call without a key. `request` must be plain JSON. |
+| Bounded status | state, `exit_code`, `failure`, `elapsed_seconds`, `heartbeat_at`, the last 20 log lines (each cut to 400 characters; `log_tail_truncated` says whether anything was dropped or cut), `result` for a terminal job, and `log_ref`. |
 | Full log by reference | `job_log(job_id, offset)` in pages of up to 16,000 characters (64,000 maximum), with `next_offset`. |
-| Bounded wait | `job_wait` blocks at most `max_wait_seconds` (45 s by default; refused above 50 s). It says `max_seconds_capped_to` when it capped the request. It polls `get` with backoff, or uses the store's `wait_for_change` if the store provides it. |
-| Cancel | requests cancellation; the store or worker stops the job. A finished job is unchanged. |
+| Bounded wait | `job_wait` blocks at most `max_wait_seconds` (45 s by default; a setting outside 1-50 s is refused). It says `max_seconds_capped_to` when it capped the request, and refuses a negative or non-finite `max_seconds`. It polls `get` with backoff, or uses the store's `wait_for_change` in slices of at most 2 s, re-reading the job after each, so a lost notification costs at most one slice. |
+| Cancel | requests cancellation; the store or worker stops the job. A job that is already finished, or finishes during the call, is reported as `cancel: "already finished"`. |
 | Envelope | start and non-terminal states hint `job_wait` with the real `job_id`; terminal states say `done: true`. |
 | Caller isolation | a job belongs to the caller that started it; anyone else gets `job_not_found`, the same answer as for a job that does not exist. |
-| Launch failures | if `launch` raises, the job is marked failed and the response says so; it never stays queued forever. |
+| Launch failures | if `launch` raises, the job is marked failed with a fixed message (the exception is logged, never returned: it can carry DSNs or tokens). |
+| Interrupted launches | if the call is cancelled during `launch`, or the server dies before it, the job stays queued with no `launched_at`, and the next start with the same key launches it. |
 | Retries return the outcome | a retry with the same key returns the same job, also when it failed. New work, including another attempt after a failure, takes a new key. |
 
-`launch` runs inside the tool call, so it must only hand the job over (enqueue it, or `asyncio.create_task` for an in-process worker) and return; it must never do the work itself.
+There are two ways to hand a job to a worker:
 
-What stays with the service: the worker that runs the job and writes its log,
-honouring `cancel_requested`; authentication (who `caller` is); and the store.
+- **The row is the queue** (preferred): pass no `launch`. The worker picks up
+  queued rows itself (`SELECT ... WHERE state = 'queued' FOR UPDATE SKIP LOCKED`),
+  so nothing is lost between inserting the job and starting it.
+- **`launch`**: a callback that enqueues the job (or `asyncio.create_task` for an
+  in-process worker) and returns at once; it runs inside the tool call and must
+  never do the work itself. It can run more than once for one job (an
+  interrupted launch is relaunched, and two concurrent retries can both launch
+  before either is recorded), so the worker must claim the job atomically,
+  `UPDATE mcp_job SET state = 'running', started_at = now() WHERE job_id = :job_id
+  AND state = 'queued' RETURNING *`, and stop if no row comes back.
+
+What stays with the service: the worker that runs the job, writes its log,
+updates `heartbeat_at` and honours `cancel_requested`; a reaper (below);
+authentication (who `caller` is); and the store.
 
 ### Implementing `JobStore`
 
@@ -142,7 +160,9 @@ CREATE TABLE mcp_job (
     idempotency_key  text,
     request_hash     text,
     cancel_requested boolean NOT NULL DEFAULT false,
-    result           jsonb
+    result           jsonb,
+    launched_at      timestamptz,
+    heartbeat_at     timestamptz
 );
 -- NULL keys are distinct in a unique index, so calls without a key never collide.
 CREATE UNIQUE INDEX mcp_job_idempotency ON mcp_job (caller, idempotency_key);
@@ -157,8 +177,10 @@ CREATE TABLE mcp_job_log (
 
 `caller` is `NOT NULL DEFAULT ''` because Postgres treats NULLs as distinct in a
 unique index: with a nullable `caller`, two key-carrying calls from a
-single-tenant server would never collide. Map `None` to `''` in the store, or
-use `NULLS NOT DISTINCT` (Postgres 15+).
+single-tenant server would never collide. Store `None` as `''`; `JobTools`
+treats `None` and `''` as the same caller, so the store need not map it back.
+Do not use `NULLS NOT DISTINCT` on this index instead: it would also make
+every call without a key collide with the first one.
 
 The statements, with bind parameters:
 
@@ -184,21 +206,46 @@ SET cancel_requested = true,
 WHERE job_id = :job_id AND state IN ('queued', 'running')
 RETURNING *;
 
+-- mark_launched
+UPDATE mcp_job SET launched_at = now() WHERE job_id = :job_id AND launched_at IS NULL;
+
 -- mark_failed
 UPDATE mcp_job SET state = 'failed', error = :error, finished_at = now()
 WHERE job_id = :job_id AND state IN ('queued', 'running')
 RETURNING *;
 ```
 
+`request_cancel` returns no row for a job that is already terminal; `JobTools`
+then re-reads the job and reports it as finished.
+
 For `read_log`, a line-based log can use the `seq` of the last line returned as
-the offset (`WHERE seq > :offset ORDER BY seq`), cutting the page at `limit`
-characters; offsets only need to be monotonic, with 0 as the start. A service
+the offset (`WHERE seq > :offset ORDER BY seq`), stopping once the page passes
+`limit` characters. A page that is not `eof` must advance, so it always holds
+at least one line, even one longer than `limit`; `JobTools` raises rather than
+hint the same offset forever. Offsets only need to be monotonic, with 0 as the
+start. A service
 that already keeps its job state elsewhere (harava's `job` table, savy's
 queue) implements the protocol over that instead of adding these tables.
 
 Durability is the point: a job in an in-memory dict, or known only by a PID,
 is lost when the server restarts, and its status stops answering.
 `MemoryJobStore` is for tests only.
+
+Durable state also outlives a worker that dies mid-job: its row says `running`
+forever, and every `job_wait` hints waiting again. **A reaper is required.**
+The worker updates `heartbeat_at` while it runs (every few seconds), and a
+periodic task fails jobs whose worker has gone quiet, and launched jobs that no
+worker ever claimed:
+
+```sql
+UPDATE mcp_job
+SET state = 'failed', finished_at = now(),
+    error = 'The worker stopped responding; the job was abandoned.'
+WHERE (state = 'running' AND coalesce(heartbeat_at, started_at) < now() - interval '2 minutes')
+   OR (state = 'queued' AND launched_at < now() - interval '10 minutes');
+```
+
+Pick the intervals from the job's real heartbeat cadence and queue latency.
 
 ## The contract test
 
